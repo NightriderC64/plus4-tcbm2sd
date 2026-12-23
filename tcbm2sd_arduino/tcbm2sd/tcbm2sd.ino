@@ -535,6 +535,9 @@ void set_error_msg(uint8_t error) {
     case 23:
       strcpy_P((char*)output_buf, (const char*)F("23, READ ERROR,00,00\r"));
       break;
+    case 25:
+      strcpy_P((char*)output_buf, (const char*)F("25, WRITE ERROR,00,00\r"));
+      break;
     case 26:
       strcpy_P((char*)output_buf, (const char*)F("26, WRITE PROTECT ON,00,00\r"));
       break;
@@ -547,8 +550,14 @@ void set_error_msg(uint8_t error) {
     case 63:
       strcpy_P((char*)output_buf, (const char*)F("63, FILE EXISTS,00,00\r"));
       break;
+    case 66:
+      strcpy_P((char*)output_buf, (const char*)F("66, ILLEGAL TRACK OR SECTOR,00,00\r"));
+      break;
+    case 72:
+      strcpy_P((char*)output_buf, (const char*)F("72, DISK FULL,00,00\r"));
+      break;
     case 73:
-      strcpy_P((char*)output_buf, (const char*)F("73, TCBM2SD BY YTM 2024,00,02\r"));
+      strcpy_P((char*)output_buf, (const char*)F("73, TCBM2SD BY YTM 2024,00,03\r"));
       break;
     case 74:
       strcpy_P((char*)output_buf, (const char*)F("74, DRIVE NOT READY,00,00\r"));
@@ -610,7 +619,78 @@ void pwd_get_current_dir(char * buffer) {
     }
 }
 
+// after a failed write SdFat keeps the sector that can't be written in its only buffer and nothing else
+// can be read or written until that succeeds; drop it, open files stay valid
+void drop_failed_write() {
+	SD.volumeBegin();
+}
 
+// create an empty, formatted D64 in the current directory and enter it: type 1 = 35 tracks, 2 = 40 tracks
+// return error code for set_error_msg
+uint8_t create_image(uint8_t type) {
+	uint8_t *buf = _di.image; // not in image, so the sector buffer is free
+	uint16_t blocks;
+	uint8_t ret;
+
+	if (in_image) { return 26; }
+	switch (type) {
+		case 1: blocks = 683; break;
+		case 2: blocks = 768; break;
+		default: return 30;
+	}
+	input_to_filename(4);
+	if (!filename[0] || filename[16] || strpbrk_P(filename, PSTR("*?$/"))) { return 30; } // no name, too long, illegal characters
+	if (strlen(pwd)+strlen(filename) >= sizeof(fullfname)) { return 26; } // path size overflow
+	strcpy(fullfname, pwd);
+	strcat(fullfname, filename);
+	if (SD.exists(fullfname)) { return 63; }
+	disk_img = SD.open(fullfname, O_RDWR | O_CREAT | O_EXCL);
+	if (!disk_img) { return 26; }
+
+	for (uint16_t i=0; i<blocks; i++) {
+		memset(buf, 0, 256);
+		if (i==357) { // 18/0, BAM and disk name
+			buf[0] = 18;
+			buf[1] = 1;
+			buf[2] = 'A';
+			for (uint8_t t=1; t<=35; t++) {
+				uint8_t s = di_sectors_per_track(D64, t);
+				uint32_t map = (1UL << s) - 1;
+				if (t==18) { map &= ~3UL; s -= 2; } // this sector and the directory
+				buf[t*4] = s;
+				buf[t*4+1] = map;
+				buf[t*4+2] = map >> 8;
+				buf[t*4+3] = map >> 16;
+			}
+			memset(buf+0x90, 0xa0, 0x1b);
+			for (uint8_t j=0; filename[j] && filename[j]!='.'; j++) { buf[0x90+j] = filename[j]; } // file name without extension
+			buf[0xa2] = '0';
+			buf[0xa3] = '0';
+			buf[0xa5] = '2';
+			buf[0xa6] = 'A';
+		}
+		if (i==358) { // 18/1, empty directory
+			buf[1] = 0xff;
+		}
+		if (disk_img.write(buf, 256) != 256) {
+			// if what was written so far can be stored then the card is fine, just full
+			ret = disk_img.sync() ? 72 : 25;
+			goto fail;
+		}
+	}
+	ret = 25;
+	if (disk_img.sync()) {
+		di = di_load_image(&disk_img);
+		if (di) {
+			in_image = true;
+			return 0;
+		}
+	}
+fail:
+	if (ret == 25) { drop_failed_write(); }
+	disk_img.remove(); // closes it, too
+	return ret;
+}
 
 void handle_command() {
 	char *fname;
@@ -841,6 +921,11 @@ void handle_command() {
 		input_to_filename(3);
 		state = STATE_FASTLOAD;
 		if (debug2) { Serial.print(F("UFastload:[")); Serial.print(filename); Serial.println(F("]")); }
+		return;
+	}
+	// U0<%00000110><type><filename> - create D64 image and enter it, type 0: only report firmware version (also within image)
+	if (input_buf[0]=='U' && input_buf[1]=='0' && input_buf[2]==0x06) {
+		set_error_msg(input_buf[3] ? create_image(input_buf[3]) : 73);
 		return;
 	}
 	if (in_image && input_buf[0]=='U' && input_buf[1]=='0') {
@@ -1516,6 +1601,24 @@ void send_data_stream(bool fast_mode) {
 	state = STATE_IDLE;
 }
 
+// The controller has the last byte of a block write confirmed, but that byte is still on the port and could be
+// taken for a command ($81-$84). Status of the whole transfer stays visible for about .1ms, less if controller moves on.
+void fastblock_write_end(uint8_t last) {
+	const uint8_t d = last << 2; // the way it looks in PIND and PINB
+	const uint8_t b = last >> 6;
+	// Kernal checks if the device is there by putting $55 on the port and it wants to see status OK already 5us later,
+	// so no interrupts here and this loop must be short. If last byte is $55 there is no change to see, so status goes
+	// away earlier (35us) and controller may miss it. Then it sees status OK and has to ask for error message.
+	uint8_t n = (last == 0x55) ? 16 : 60;
+	noInterrupts();
+	while (--n && (PINC & 0x08) && (PIND & 0xFC) == d && (PINB & 0x03) == b);
+	PORTC &= 0xFC; // tcbm_set_status(TCBM_STATUS_OK), but faster
+	if (last >= TCBM_CODE_COMMAND && last <= TCBM_CODE_SEND) {
+		while (tcbm_get_dav() == 1 && tcbm_port_read() == last);
+	}
+	interrupts();
+}
+
 void state_fastblock(void) {
 	uint8_t status = TCBM_STATUS_OK;
 	uint8_t b; // current value
@@ -1526,7 +1629,6 @@ void state_fastblock(void) {
 	bool done = false;
 	uint32_t offs;
 	uint16_t bytes;
-	size_t r; // debug: number of written bytes
 
 	tcbm_set_ack(ack); // set ack high (it should be already high)
 
@@ -1537,8 +1639,14 @@ void state_fastblock(void) {
 		offs = di_get_ts_image_offs(di, filename[0], filename[1]);
 		bytes = filename[2] << 8;
 		if (debug2) { Serial.print(F("seekto:")); Serial.print(offs,HEX); }
+		// writing must stay within the image, with an error the data is received but not stored
+		if (state == STATE_FAST_BLOCKWRITE && (offs >= di->file->fileSize() || offs + (bytes ? bytes : 65536UL) > di->file->fileSize())) {
+			ret = 66;
+		}
 		// seek to needed block
-		di->file->seekSet(offs);
+		else if (!di->file->seekSet(offs) && state == STATE_FAST_BLOCKWRITE) {
+			ret = 25;
+		}
 	} else {
 		status = TCBM_STATUS_SEND;
 		ret = 74; // drive (image) not ready
@@ -1590,16 +1698,21 @@ void state_fastblock(void) {
 					while (!(tcbm_get_dav() == dav)); // wait for data
 					b = tcbm_port_read();
 					bytes--;
-					if (bytes==0) {
-						status = TCBM_STATUS_EOI; // status must be set with last valid byte
-						if (debug2) { Serial.println(F("EOF")); }
-					}
 					c++;
-					tcbm_set_status(status); // put out status
-					if (debug2>1) { Serial.print(F("ACK=")); Serial.print(ack); }
-					tcbm_set_ack(ack);	// confirm we got it
-					r = di->file->write(b);
-					if (debug2>1) { Serial.print(c,HEX); Serial.print(F(" : ")); Serial.print(b, HEX); Serial.print(F(" : ")); Serial.println(r, HEX); }
+					if (bytes) {
+						tcbm_set_ack(ack);	// confirm we got it
+						if (!ret && di->file->write(b) != 1) { ret = 25; }
+					} else {
+						// last byte: store everything on the card first, then confirm it together with the result
+						if (!ret && (di->file->write(b) != 1 || !di->file->sync())) { ret = 25; }
+						tcbm_set_status(ret ? TCBM_STATUS_SEND : TCBM_STATUS_EOI);
+						tcbm_set_ack(ack);
+						fastblock_write_end(b);
+						if (ret == 25) { drop_failed_write(); }
+						if (debug2) { Serial.println(F("EOF")); }
+						done = true;
+					}
+					if (debug2>1) { Serial.print(c,HEX); Serial.print(F(" : ")); Serial.print(b, HEX); Serial.print(F(" : ")); Serial.println(ret); }
 					break;
 				default:
 					break;

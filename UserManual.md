@@ -223,13 +223,13 @@ or with JiffyDOS:
 | `MD:<dir name>` | `MD:GAMES` | Create an empty directory in current folder |
 | `RD:<dir name>` | `RD:GAMES` | Remove a directory. It must be empty |
 | `I` | `I`| Initialize SD card interface after card eject/insert if the card's slot doesn't have a sensor |
-| `UI` | `UI` | Trigger startup status `73, TCBM2SD BY YTM 2024,00,02` |
-| `UJ` | `UJ` | Trigger startup status `73, TCBM2SD BY YTM 2024,00,02` |
+| `UI` | `UI` | Trigger startup status `73, TCBM2SD BY YTM 2024,00,03` |
+| `UJ` | `UJ` | Trigger startup status `73, TCBM2SD BY YTM 2024,00,03` |
 
 Notes about retuned status messages:
 
 1. Any unrecognized command will result in status `99, UNKNOWN,00,00`
-2. The last two numbers in the startup message are major/minor version. I don't expect to ever change major version. Minor version was changed when significant new features were added: from `00` to `01` with disk image support and to `02` with fastload utility commands
+2. The last two numbers in the startup message are major/minor version. I don't expect to ever change major version. Minor version was changed when significant new features were added: from `00` to `01` with disk image support to `02` with fastload utility commands and to `03` with the command that creates disk images
 3. `S`cratch can only remove one file at a time, even with wildcards
 
 ### <a name='Changingdevicenumberhardwareorsoftware'></a>Changing device number (hardware or software)
@@ -325,3 +325,38 @@ Command: `U0+chr$(2)+chr$(track)+chr$(sectors)+chr$(number-of-blocks-to-read)`
 Description: Fast save consecutive sectors starting with initial track and sector. The transfer will not stop until number of blocks is exhausted. That parameter must be equal to 1 or more. This works only within disk images. You will get as many sectors as needed, they will be read from following tracks if necessary (just like the data is arranged within disk image file).
 
 The example code for both block read and save can be found in [loader/block-rw.asm](loader/block-rw.asm).
+
+Since version `03` the result of writing to the SD card is reported. The number of bytes sent by the computer is always the same, also after an error. All data is on the card before the last byte is confirmed.
+
+| STATUS with the last byte | channel 15 | meaning |
+|---|---|---|
+| 3 | `00, OK` | written |
+| 2 | `25, WRITE ERROR` | the card has reported an error; some of the sectors may be written |
+| 2 | `66, ILLEGAL TRACK OR SECTOR` | the range goes outside of the disk image, nothing was written |
+| 0 | any of the above | read too late |
+
+STATUS stays valid for about 100us after ACK, or 35us if the last byte is `$55`, or until the byte on the port is changed. Disable interrupts and read it right after ACK. If it's 0, read the message from channel 15.
+
+The last byte may stay on the port. Versions before `03` would take values `$81`-`$84` for a command and hang, there it has to be replaced by `$00` immediately after ACK.
+
+#### <a name='Creatediskimage'></a>Create disk image
+
+Command: `U0+chr$(6)+chr$(type)+<filename>`
+
+Create an empty, formatted D64 file in the current directory and enter it. Available since version `03`, any older one responds with `30, SYNTAX ERROR`.
+
+| type | tracks | size |
+|---|---|---|
+| 0 | - | don't create anything, only return the same message as `UI` |
+| 1 | 35 | 174848 |
+| 2 | 40 | 196608 |
+
+```
+OPEN 15,8,15,"U0"+CHR$(6)+CHR$(1)+"NEW.D64":CLOSE 15
+```
+
+The name can have up to 16 characters without `*`, `?`, `$` and `/`. The part before the first dot becomes the name of the disk, the ID is `00`. It takes about 2 seconds, longer if the card is nearly full.
+
+Status is one of: `00, OK`, `25, WRITE ERROR`, `26, WRITE PROTECT ON` (within an image or the file can't be created), `30, SYNTAX ERROR` (wrong type or name), `63, FILE EXISTS`, `72, DISK FULL`. After an error the incomplete file is removed.
+
+Type 0 works also within disk images and it doesn't leave them, unlike `UI`.

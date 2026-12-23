@@ -91,6 +91,7 @@ typedef struct imagefile {
 } ImageFile;
 
 
+extern DiskImage _di; // the only one
 DiskImage *di_load_image(File32 *file);
 
 int di_status(DiskImage *di, char *status);
